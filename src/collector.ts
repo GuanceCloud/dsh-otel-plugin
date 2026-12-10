@@ -89,7 +89,7 @@ function usage(value: unknown): TokenUsage {
   }
 }
 
-function skillFromArguments(value: unknown): SkillUse | undefined {
+export function skillFromArguments(value: unknown): SkillUse | undefined {
   const pending: unknown[] = [value]
   while (pending.length > 0) {
     const item = pending.pop()
@@ -112,6 +112,13 @@ function parseArguments(value: unknown): unknown {
   } catch {
     return value
   }
+}
+
+function errorLabel(value: unknown): string | undefined {
+  // Error types are identifiers. Messages, stacks, and receiver errors are not telemetry metadata.
+  if (typeof value !== 'string' || !/^[a-zA-Z][a-zA-Z0-9_.:-]{0,63}$/.test(value)) return undefined
+  if (/^(?:(?:sk|pk|ak)-|gh[pousr]_)[A-Za-z0-9_-]{12,}$/i.test(value)) return undefined
+  return value
 }
 
 function sessionIdentity(record: SessionTelemetryRecord): SessionIdentity | undefined {
@@ -156,7 +163,7 @@ function terminal(reason: JsonObject | undefined): {
   kind: string
   errorType?: string
 } {
-  const kind = string(reason?.kind) ?? 'unknown'
+  const kind = errorLabel(reason?.kind) ?? 'unknown'
   if (kind === 'completed' || kind === 'max-tokens') {
     return { finalStatus: 'completed', status: 'ok', kind }
   }
@@ -166,7 +173,7 @@ function terminal(reason: JsonObject | undefined): {
       finalStatus: 'completed',
       status: 'error',
       kind,
-      errorType: string(error?.code) ?? string(error?.name) ?? 'LlmError',
+      errorType: errorLabel(error?.code) ?? errorLabel(error?.name) ?? 'LlmError',
     }
   }
   return { finalStatus: 'cancelled', status: kind === 'blocked' ? 'error' : 'ok', kind }
@@ -312,7 +319,7 @@ export class TurnCollector {
             name,
             startTime: record.time,
             endTime: record.time,
-            arguments: body.arguments,
+            arguments: parseArguments(body.arguments),
             status: 'ok',
             step: number(body.step) ?? 1,
             complete: false,
@@ -327,7 +334,7 @@ export class TurnCollector {
         tool.status = isError ? 'error' : 'ok'
         tool.complete = true
         const error = object(body.error)
-        const errorType = string(error?.code) ?? string(error?.name)
+        const errorType = errorLabel(error?.code) ?? errorLabel(error?.name)
         if (errorType !== undefined) tool.errorType = errorType
         return undefined
       }

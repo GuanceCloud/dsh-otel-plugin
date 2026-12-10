@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
+import { CLOSED_PRIVACY, compilePrivacyPolicy, INVALID_PRIVACY, type PrivacyPolicy } from './privacy-policy.js'
 
 /** Content stored in trace attributes. */
 export type ContentCaptureMode = 'none' | 'preview' | 'full'
@@ -44,6 +45,7 @@ export interface ResolvedConfig {
   agentName: string
   agentVersion: string
   captureContent: ContentCaptureMode
+  privacy?: PrivacyPolicy
   maxAttributeLength: number
   batchDelayMs: number
   exportTimeoutMs: number
@@ -113,18 +115,20 @@ function readJsonIfExists(file: string): {
 
 function resolveFileConfig(context: ResolveConfigContext, env: NodeJS.ProcessEnv): {
   values: Record<string, unknown>
+  privacy: unknown[]
   files: string[]
   warnings: string[]
 } {
   const home = context.home ?? homedir()
   const cwd = context.cwd ?? process.cwd()
   const dshHome = stringValue(env.DSH_HOME, join(home, '.dsh'))
-  const globalFile = join(dshHome, 'gtrace.json')
+  const globalFile = stringValue(env.DSH_OTEL_CONFIG_FILE, join(dshHome, 'gtrace.json'))
   const localFile = join(cwd, '.dsh', 'gtrace.json')
   const global = readJsonIfExists(globalFile)
-  const local = readJsonIfExists(localFile)
+  const local = localFile === globalFile ? { values: {}, loaded: false } : readJsonIfExists(localFile)
   return {
     values: { ...global.values, ...local.values },
+    privacy: [global.values.privacy, local.values.privacy],
     files: [global.loaded ? globalFile : '', local.loaded ? localFile : ''].filter(Boolean),
     warnings: [global.warning, local.warning].filter((item): item is string => Boolean(item)),
   }
@@ -216,6 +220,15 @@ export function resolveConfig(
     ...parseResourceAttributes(env.DSH_OTEL_RESOURCE_ATTRIBUTES),
     ...parseResourceAttributes(options.resourceAttributes),
   }
+  let privacy = CLOSED_PRIVACY
+  if (file.warnings.length === 0) {
+    try {
+      privacy = compilePrivacyPolicy(file.privacy, 'dsh')
+    } catch {
+      // Rule compilation errors can contain the pattern or replacement. Log only a fixed message.
+    }
+  }
+  if (privacy.closed) file.warnings.push(INVALID_PRIVACY)
 
   return {
     enabled: booleanValue(options.enabled ?? env.DSH_OTEL_ENABLED ?? values.enabled, true),
@@ -235,6 +248,7 @@ export function resolveConfig(
     agentName: stringValue(options.agentName ?? env.DSH_OTEL_AGENT_NAME, 'DeepSeek Harness'),
     agentVersion: stringValue(options.agentVersion ?? env.DSH_OTEL_AGENT_VERSION, 'unknown'),
     captureContent: captureMode(options.captureContent ?? env.DSH_OTEL_CAPTURE_CONTENT ?? values.captureContent),
+    privacy,
     maxAttributeLength: integerValue(options.maxAttributeLength ?? env.DSH_OTEL_MAX_ATTRIBUTE_LENGTH
       ?? values.maxAttributeLength, 4096, 128, 65_536),
     batchDelayMs: integerValue(options.batchDelayMs ?? env.DSH_OTEL_BATCH_DELAY_MS, 500, 50, 60_000),

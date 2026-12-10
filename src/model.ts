@@ -1,3 +1,5 @@
+import type { Finding } from './privacy.js'
+
 /** Token accounting reported for one model step. */
 export interface TokenUsage {
   input: number
@@ -90,4 +92,5 @@ export interface SpanModel {
   status: 'ok' | 'error'
   attributes: Record<string, string | number | boolean | string[] | number[] | boolean[]>
   kind: 'root' | 'llm' | 'tool' | 'skill' | 'assistant'
+  findings?: Finding[]
 }

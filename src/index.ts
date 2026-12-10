@@ -77,7 +77,6 @@ export class DeepSeekHarnessOtelBackend extends SessionTelemetryBackend {
       resolved.agentVersion = detectDshVersion()
     }
     this.config = resolved
-    this.sharing = resolved.enabled ? 'full' : 'disabled'
     this.fileLogger.info(
       `plugin constructed; enabled=${resolved.enabled}; `
       + `config_files=${resolved.configSourceFiles.length}`,
@@ -85,22 +84,31 @@ export class DeepSeekHarnessOtelBackend extends SessionTelemetryBackend {
     for (const warning of resolved.configSourceWarnings) ctx.logger.warn(`dsh-otel-plugin: ${warning}`)
     for (const warning of resolved.configSourceWarnings) this.fileLogger.warn(warning)
     if (!resolved.enabled) {
+      this.sharing = 'disabled'
       this.runtime = undefined
       ctx.logger.info('dsh-otel-plugin: disabled')
       this.fileLogger.info('disabled')
       return
     }
-    this.runtime = createTelemetry(resolved)
+    try {
+      this.runtime = createTelemetry(resolved)
+    } catch {
+      this.sharing = 'disabled'
+      ctx.logger.warn('dsh-otel-plugin: telemetry initialization failed')
+      this.fileLogger.warn('telemetry initialization failed')
+      return
+    }
+    this.sharing = 'full'
     // Both 0.1.x and 0.2.x default to live capture; their third argument differs.
     new SessionTelemetryCoordinator(ctx, this)
     ctx.logger.info(
-      `dsh-otel-plugin: enabled; traces=${resolved.traceUrl}; `
-      + `metrics=${resolved.metricsEnabled ? resolved.metricsUrl : 'disabled'}; `
+      `dsh-otel-plugin: enabled; traces=${safeOrigin(resolved.traceUrl)}; `
+      + `metrics=${resolved.metricsEnabled ? safeOrigin(resolved.metricsUrl) : 'disabled'}; `
       + `capture=${resolved.captureContent}`,
     )
     this.fileLogger.info(
-      `enabled; trace_url=${safeUrl(resolved.traceUrl)}; `
-      + `metrics_url=${resolved.metricsEnabled ? safeUrl(resolved.metricsUrl) : 'disabled'}; `
+      `enabled; trace_origin=${safeOrigin(resolved.traceUrl)}; `
+      + `metrics_origin=${resolved.metricsEnabled ? safeOrigin(resolved.metricsUrl) : 'disabled'}; `
       + `capture=${resolved.captureContent}; log_path=${this.fileLogger.path}`,
     )
   }
@@ -108,7 +116,12 @@ export class DeepSeekHarnessOtelBackend extends SessionTelemetryBackend {
   /** Collect synchronously and enqueue all network work off the session event path. */
   emit(record: SessionTelemetryRecord): void {
     if (!this.runtime || this.closed) return
-    const turn = this.collector.accept(record)
+    let turn
+    try {
+      turn = this.collector.accept(record)
+    } catch {
+      return
+    }
     if (!turn) return
     this.pending = this.pending.then(async () => {
       try {
@@ -124,10 +137,9 @@ export class DeepSeekHarnessOtelBackend extends SessionTelemetryBackend {
           `exported turn=${turn.turnId}; spans=${models?.length ?? 0}; `
           + `status=${turn.status}; duration_ms=${Date.now() - startedAt}`,
         )
-      } catch (error) {
-        const message = String(error)
-        this.loggerCtx.logger.warn(`dsh-otel-plugin: export failed: ${message}`)
-        this.fileLogger.error(`export failed; turn=${turn.turnId}; error=${message}`)
+      } catch {
+        this.loggerCtx.logger.warn('dsh-otel-plugin: export failed')
+        this.fileLogger.error(`export failed; turn=${turn.turnId}`)
       }
     })
   }
@@ -145,18 +157,17 @@ export class DeepSeekHarnessOtelBackend extends SessionTelemetryBackend {
     })
     try {
       await Promise.race([work, deadline])
+    } catch {
+      this.fileLogger.warn('telemetry shutdown did not complete')
     } finally {
       if (timer !== undefined) clearTimeout(timer)
     }
   }
 }
 
-function safeUrl(value: string): string {
+function safeOrigin(value: string): string {
   try {
-    const url = new URL(value)
-    url.search = ''
-    url.hash = ''
-    return url.toString()
+    return new URL(value).origin
   } catch {
     return '<invalid-url>'
   }

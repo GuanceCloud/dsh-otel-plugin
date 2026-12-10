@@ -138,7 +138,7 @@ dsh --profile headless 'inspect this project'
 
 同时支持 `OTEL_EXPORTER_OTLP_ENDPOINT`、`OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`、`OTEL_EXPORTER_OTLP_METRICS_ENDPOINT`、`OTEL_EXPORTER_OTLP_HEADERS`、`OTEL_SERVICE_NAME` 和 `OTEL_RESOURCE_ATTRIBUTES`。
 
-插件默认会写入不含消息正文、工具参数和结果的诊断日志：启动时记录最终上报地址；每个终态 turn 记录导出的 span 数量、状态和耗时；网络失败记录 warning。设置 `DSH_OTEL_DEBUG=true` 可额外输出配置警告和禁用状态。
+插件启动时记录导出端点的来源（协议、主机和端口）。每个终态 turn 记录导出的 span 数量、状态和耗时，导出失败时记录通用警告。
 
 插件自己的诊断日志位于 `$DSH_HOME/gtrace-hooks.log`；未设置 `DSH_HOME` 时是 `~/.dsh/gtrace-hooks.log`。文件日志独立于 DSH console logger，写入失败不会阻塞 Agent。
 
@@ -162,9 +162,7 @@ dsh --profile headless 'inspect this project'
 
 ## 隐私
 
-默认 `preview` 最多保留 1024 字符；所有内容在进入 span 前递归脱敏并裁剪。键名匹配 authorization、cookie、password、secret、token、API key、private key 或 credential 时整值屏蔽，正文中的 Bearer token 和常见 `sk-*`/`pk-*`/`ak-*` 密钥也会屏蔽。`captureContent=none` 不上传消息、参数、结果、命令和 preview，只保留长度、状态、模型和计数。
-
-Session、turn、call ID 只存在于 Trace，不进入 Resource Attributes。Metric tag 不含 prompt、output、路径、命令、结果和堆栈。
+在 `$DSH_HOME/gtrace.json`（默认 `~/.dsh/gtrace.json`）的 `privacy` 中配置内容分类与脱敏规则。默认沿用 DSH 的凭据掩码，电话号码规则需显式启用。配置示例包含如何分别关闭用户输入和助手输出，并说明规则、风险发现、项目覆盖与升级行为。[Configure DeepSeek Harness telemetry privacy](docs/telemetry-privacy.md)
 
 ## 开发验证
 
