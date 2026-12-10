@@ -17,6 +17,7 @@
     "dist",
     "cordis.patch.yml",
     "README.md",
+    "docs/telemetry-privacy.md",
     "LICENSE"
   ],
   "scripts": {
@@ -41,7 +42,8 @@
     "@opentelemetry/exporter-trace-otlp-proto": "^0.221.0",
     "@opentelemetry/resources": "^2.10.0",
     "@opentelemetry/sdk-metrics": "^2.10.0",
-    "@opentelemetry/sdk-trace-base": "^2.10.0"
+    "@opentelemetry/sdk-trace-base": "^2.10.0",
+    "re2js": "2.10.0"
   },
   "peerDependencies": {
     "@deepseek-ai/cordis": "^4.0.1",

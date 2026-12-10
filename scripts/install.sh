@@ -144,7 +144,7 @@ resolve_archive() {
 
 config_file="${DSH_OTEL_CONFIG_FILE:-${DSH_HOME:-$HOME/.dsh}/gtrace.json}"
 configure() {
-  [[ "$write_config" -eq 1 ]] || return
+  [[ "$write_config" -eq 1 ]] || return 0
   require_command node
   local tags_json='[]'
   if [[ ${#tags[@]} -gt 0 ]]; then

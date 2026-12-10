@@ -49,6 +49,21 @@ function metricAttributes(span: SpanModel, includeConversation: boolean): Attrib
   return Object.fromEntries(keys.flatMap(key => span.attributes[key] === undefined ? [] : [[key, span.attributes[key]]]))
 }
 
+function attachFindings(span: Span, model: SpanModel, limit: number): void {
+  if (!model.findings?.length) return
+  const { traceId, spanId } = span.spanContext()
+  const entries: string[] = []
+  let length = 2 // JSON array delimiters
+  for (const finding of model.findings) {
+    const entry = JSON.stringify({ ...finding, trace_id: traceId, span_id: spanId })
+    const additional = entry.length + (entries.length ? 1 : 0)
+    if (length + additional > limit) continue
+    entries.push(entry)
+    length += additional
+  }
+  if (entries.length) span.setAttribute('gtrace.risk.findings', `[${entries.join(',')}]`)
+}
+
 /** Create official OTel SDK pipelines for Trace and Metrics. */
 export function createTelemetry(config: ResolvedConfig): TelemetryRuntime {
   const resource = resourceFromAttributes({
@@ -127,6 +142,7 @@ export function createTelemetry(config: ResolvedConfig): TelemetryRuntime {
       startTime: root.startTime,
       attributes: root.attributes,
     }, ROOT_CONTEXT)
+    attachFindings(rootSpan, root, config.maxAttributeLength)
     const spans = new Map<string, Span>([[root.id, rootSpan]])
     const contexts = new Map<string, Context>([[root.id, trace.setSpan(ROOT_CONTEXT, rootSpan)]])
     for (const model of models.filter(item => item.kind !== 'root')) {
@@ -140,6 +156,7 @@ export function createTelemetry(config: ResolvedConfig): TelemetryRuntime {
         else delete attrs['triggered_by.llm_span_id']
       }
       const span = tracer.startSpan(model.name, { startTime: model.startTime, attributes: attrs }, parentContext)
+      attachFindings(span, model, config.maxAttributeLength)
       if (model.status === 'error') span.setStatus({ code: SpanStatusCode.ERROR })
       span.end(model.endTime)
       spans.set(model.id, span)
