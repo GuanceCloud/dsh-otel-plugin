@@ -19,10 +19,6 @@ function capturedText(value: unknown): string | undefined {
   return capturedText(item.parts ?? item.content)
 }
 
-function messagePreview(value: unknown): string | undefined {
-  return Array.isArray(value) ? value.map(item => JSON.stringify(item)).join('') : capturedText(value)
-}
-
 function argumentCommand(value: unknown): unknown {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined
   const args = value as Record<string, unknown>
@@ -107,10 +103,9 @@ export function buildSpanModels(turn: Turn, config: ResolvedConfig): SpanModel[]
 
   for (const call of turn.llmCalls) {
     const content = contentForSpan()
-    const input = content.capture('userInput', 'gen_ai.input.messages', call.input, 'history')
+    const input = content.history(call.input)
     const output = content.capture('assistantOutput', 'gen_ai.output.messages',
       [{ role: 'assistant', parts: call.output }], 'messages')
-    const previewCategory = content.historyCategory(call.input)
     spans.push({
       id: `llm:${call.step}`,
       parentId: rootId,
@@ -125,7 +120,7 @@ export function buildSpanModels(turn: Turn, config: ResolvedConfig): SpanModel[]
         'gen_ai.provider.name': call.provider,
         'gen_ai.request.model': call.requestModel,
         'gen_ai.response.model': call.responseModel,
-        'gen_ai.input.messages': content.serialize(input),
+        'gen_ai.input.messages': content.serialize(input.value),
         'gen_ai.output.messages': content.serialize(output),
         'gen_ai.output.type': call.finishReason === 'tool_call' ? 'tool_call' : 'text',
         'gen_ai.response.finish_reasons': call.finishReason ? [call.finishReason] : undefined,
@@ -133,7 +128,7 @@ export function buildSpanModels(turn: Turn, config: ResolvedConfig): SpanModel[]
         'gen_ai.usage.output_tokens': call.usage.output,
         'gen_ai.usage.cache_read.input_tokens': call.usage.cacheRead,
         'gen_ai.usage.reasoning.output_tokens': call.usage.reasoning,
-        input_preview: previewCategory && content.derived(previewCategory, 'input_preview', messagePreview(input)),
+        input_preview: input.preview,
         input_length: call.input.reduce<number>((length, item) => length + (JSON.stringify(item)?.length ?? 0), 0),
         output_preview: content.derived('assistantOutput', 'output_preview', capturedText(output)),
         output_length: call.outputText.length,
@@ -152,8 +147,8 @@ export function buildSpanModels(turn: Turn, config: ResolvedConfig): SpanModel[]
     const args = content.capture('toolArguments', 'gen_ai.tool.call.arguments', tool.arguments)
     const result = content.capture('toolResults', 'gen_ai.tool.call.result', tool.result, 'result')
     const skillFromCapturedArgs = tool.skill && skillFromArguments(args)
-    const skillPath = skillFromCapturedArgs?.name === tool.skill?.name ? skillFromCapturedArgs?.path : undefined
-    const capturedSkillPath = content.derived('toolArguments', 'gen_ai.skill.path', skillPath, 'skill.path')
+    const capturedSkillPath = content.derived('toolArguments', 'gen_ai.skill.path', skillFromCapturedArgs?.path, 'skill.path')
+    const skillName = content.derived('toolArguments', 'gen_ai.skill.name', skillFromArguments(capturedSkillPath)?.name, 'skill.name')
     spans.push({
       id,
       parentId: rootId,
@@ -175,7 +170,7 @@ export function buildSpanModels(turn: Turn, config: ResolvedConfig): SpanModel[]
         'triggered_by.llm_span_id': `llm:${tool.step}`,
         status: tool.status,
         'error.type': tool.errorType,
-        'gen_ai.skill.name': tool.skill?.name,
+        'gen_ai.skill.name': skillName,
         'gen_ai.skill.path': capturedSkillPath,
         skill_call_id: tool.skill ? tool.callId : undefined,
       }) as SpanModel['attributes'],
@@ -186,7 +181,7 @@ export function buildSpanModels(turn: Turn, config: ResolvedConfig): SpanModel[]
       spans.push({
         id: `skill:${tool.callId}`,
         parentId: id,
-        name: `skill:${tool.skill.name}`,
+        name: `skill:${skillName ?? 'unknown'}`,
         startTime: tool.startTime,
         endTime: tool.endTime,
         status: tool.status,
@@ -194,10 +189,10 @@ export function buildSpanModels(turn: Turn, config: ResolvedConfig): SpanModel[]
           'gen_ai.conversation.id': turn.session.id,
           session_id: turn.session.id,
           'gen_ai.operation.name': 'skill',
-          'gen_ai.skill.name': tool.skill.name,
+          'gen_ai.skill.name': skillName,
           'gen_ai.skill.path': capturedSkillPath,
           'gen_ai.skill.result.status': tool.status === 'ok' ? 'completed' : 'error',
-          'skill.name': tool.skill.name,
+          'skill.name': skillName,
           'skill.path': capturedSkillPath,
           skill_call_id: tool.callId,
           status: tool.status,

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { readFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -56,7 +56,7 @@ describe('DSH privacy', () => {
     const payload = JSON.stringify(spans)
     for (const value of absent) expect(payload).not.toContain(value)
     for (const value of present) expect(payload).toContain(value)
-    expect(spans.find(span => span.kind === 'skill')).toMatchObject({ name: 'skill:example', parentId: 'tool:call-1' })
+    expect(spans.find(span => span.kind === 'skill')).toMatchObject({ name: categories.toolArguments === false ? 'skill:unknown' : 'skill:example', parentId: 'tool:call-1' })
     expect(spans[0]?.attributes).toMatchObject({
       input_length: input.length, output_length: output.length, 'gen_ai.usage.input_tokens': 45,
     })
@@ -189,4 +189,135 @@ describe('DSH privacy', () => {
       rmSync(directory, { recursive: true, force: true })
     }
   })
+})
+
+describe('category selectors', () => {
+  const examples = [...readFileSync(new URL('../docs/telemetry-privacy.md', import.meta.url), 'utf8')
+    .matchAll(/```json\n([\s\S]+?)\n```/g)].map(match => JSON.parse(match[1]!).privacy)
+  const number = 'number 123456789012'
+  const masked = 'number [BANK_CARD]'
+
+  it.each(['preview', 'full', 'none'] as const)('uses the documented DSH policy in %s', mode => {
+    const privacy = compilePrivacyPolicy([examples[0]], 'dsh')
+    const content = new SpanContent(privacy, mode, 4096)
+    for (const category of ['userInput', 'assistantOutput', 'toolArguments', 'toolResults', 'attachments', 'systemInstructions'] as const) {
+      expect(content.capture(category, 'field', number)).toBe(mode === 'none' ? undefined : category === 'userInput' ? masked : number)
+    }
+    expect(content.capture('userInput', 'field', number + '3456')).toBe(mode === 'none' ? undefined : number + '3456')
+    const turn = fixture()
+    turn.input = [{ role: 'user', content: [{ type: 'text', text: number }] }]
+    turn.llmCalls[0]!.input = turn.input
+    const spans = buildSpanModels(turn, { ...defaultConfig, privacy, captureContent: mode })
+    expect(JSON.stringify(spans)).not.toContain(number)
+    if (mode === 'none') {
+      expect(JSON.stringify(spans)).not.toContain('example')
+      expect(spans.every(span => !span.findings?.length)).toBe(true)
+    } else {
+      expect(spans[0]?.attributes.input_preview).toBe(masked)
+      expect(spans[1]?.attributes.input_preview).toContain(masked)
+    }
+  })
+
+  it('rebuilds with changed settings and applies opt-in rules only when enabled', () => {
+    const turn = fixture()
+    const raw = 'a@example.test 192.0.2.1 eyJabc.eyJdef.abcdefgh'
+    turn.toolCalls[0]!.arguments = { command: raw }
+    const before = buildSpanModels(turn, defaultConfig)
+    expect(before[3]?.attributes.tool_command).toContain(raw)
+    const privacy = compilePrivacyPolicy([examples[1], { defaults: { rules: [
+      { id: 'ipv4-address', enabled: true }, { id: 'credential-jwt', enabled: true },
+    ] } }], 'dsh')
+    const after = buildSpanModels(turn, { ...defaultConfig, privacy })
+    expect(after[3]?.attributes.tool_command).toBe('"[REDACTED] [REDACTED] [REDACTED]"')
+    expect(JSON.stringify(after)).not.toContain(result)
+    expect(buildSpanModels(turn, defaultConfig)).toEqual(before)
+  })
+
+  it('preserves category and enabled across layers and requires all three selectors', () => {
+    const privacy = compilePrivacyPolicy([
+      { defaults: { rules: [{ id: 'n', enabled: false, category: 'userInput', pattern: '123', action: 'mask' }] },
+        agents: { dsh: { rules: [{ id: 'n', fieldPath: 'x.*.text', action: 'replace', replacement: '$1' }] } } },
+      { defaults: { rules: [{ id: 'n', replacement: 'ignored' }] }, agents: { dsh: { rules: [{ id: 'n', enabled: true }] } } },
+    ], 'dsh')
+    const content = new SpanContent(privacy, 'full', 4096)
+    expect(content.capture('userInput', 'x.0.text', number)).toBe('number $1456789012')
+    expect(content.capture('userInput', 'x.0.other', number)).toBe(number)
+    expect(content.capture('toolArguments', 'x.0.text', number)).toBe(number)
+    expect(content.capture('userInput', 'x.0.text', 'xyz')).toBe('xyz')
+    const disabled = compilePrivacyPolicy([{ defaults: { rules: [{ id: 'phone-number', category: 'userInput' }] } }], 'dsh')
+    expect(new SpanContent(disabled, 'full', 100).capture('userInput', 'x', phone)).toBe(phone)
+  })
+
+  it('applies a category-only rule to scalar messages and inherits a changed category by ID', () => {
+    const privacy = compilePrivacyPolicy([{
+      defaults: { rules: [{ id: 'omit', category: 'assistantOutput', action: 'drop' }] },
+      agents: { dsh: { rules: [{ id: 'omit', category: 'userInput' }] } },
+    }], 'dsh')
+    const content = new SpanContent(privacy, 'preview', 4096)
+    expect(content.history([number, { role: 'assistant', content: 'reply' }]).value)
+      .toEqual([{ role: 'assistant', content: 'reply' }])
+    expect(content.capture('userInput', 'prompt', number)).toBeUndefined()
+  })
+
+  it('keeps mixed history, preview aliases, attachment and tool result copies distinct', () => {
+    const privacy = compilePrivacyPolicy([{ defaults: { rules: [
+      { id: 'user', category: 'userInput', pattern: '123', action: 'replace', replacement: '123-safe' },
+      { id: 'assistant', category: 'assistantOutput', action: 'drop' },
+      { id: 'preview', category: 'toolResults', fieldPath: 'input_preview', pattern: '123', action: 'mask', riskType: 'test' },
+      { id: 'file', category: 'attachments', pattern: '123', action: 'replace', replacement: 'image-safe' },
+      { id: 'result', category: 'toolResults', fieldPath: 'gen_ai.tool.call.result.*.text', pattern: '456', action: 'replace', replacement: 'ok' },
+    ] } }], 'dsh')
+    const turn = fixture()
+    const blocks = [{ type: 'text', text: '123 456' }, { type: 'image', attachment: { attachmentId: '123' } }]
+    turn.toolCalls[0]!.result = blocks
+    turn.llmCalls[1]!.input = [
+      { role: 'user', content: [{ type: 'text', text: '123' }] },
+      { role: 'assistant', parts: [
+        { type: 'text', text: 'omit-me' }, { type: 'tool-call', arguments: '123' },
+      ] },
+      { role: 'tool', content: blocks },
+    ]
+    const spans = buildSpanModels(turn, { ...defaultConfig, privacy })
+    const llm = spans[2]!
+    expect(llm.attributes.input_preview).toContain('123-safe"')
+    expect(llm.attributes.input_preview).toContain('[REDACTED] ok')
+    expect(llm.attributes.input_preview).toContain('image-safe')
+    expect(llm.attributes.input_preview).toContain('"arguments":"123"')
+    expect(llm.attributes['gen_ai.input.messages']).toContain('123 ok')
+    expect(spans[3]?.attributes['gen_ai.tool.call.result']).toContain('123 ok')
+    expect(JSON.stringify(spans)).not.toContain('omit-me')
+    expect(llm.findings).toEqual([{ rule_id: 'preview', category: 'toolResults', risk_type: 'test', field_path: 'input_preview' }])
+  })
+
+  it('filters before clipping and does not reuse raw Skill names or command values', () => {
+    const turn = fixture()
+    turn.toolCalls[0]!.arguments = { path, cmd: 'x'.repeat(120) + ' sensitive-boundary' }
+    const privacy = compilePrivacyPolicy([{ defaults: { rules: [
+      { id: 'skill', category: 'toolArguments', pattern: 'example', action: 'replace', replacement: 'safe' },
+      { id: 'command', category: 'toolArguments', fieldPath: 'tool_command', pattern: 'sensitive-boundary', action: 'drop' },
+    ] } }], 'dsh')
+    const spans = buildSpanModels(turn, { ...defaultConfig, privacy, captureContent: 'preview', maxAttributeLength: 128 })
+    expect(spans[3]?.attributes.tool_command).toBeUndefined()
+    expect(spans[4]?.name).toBe('skill:safe')
+    expect(JSON.stringify(spans)).not.toContain('example')
+  })
+
+  it.each([{ category: 'UserInput' }, { category: null }, { category: ['userInput'] }, { pattern: '[PRIVATE' }])(
+    'fails closed with a safe indexed diagnostic for %j', invalid => {
+      const dir = mkdtempSync(join(tmpdir(), 'dsh-private-'))
+      try {
+        const file = join(dir, 'PRIVATE.json')
+        writeFileSync(file, JSON.stringify({ token: 'PRIVATE', privacy: { agents: { PRIVATE: { rules: [
+          { id: 'PRIVATE', action: 'mask', ...invalid },
+        ] } } } }))
+        const config = resolveConfig({}, { DSH_OTEL_CONFIG_FILE: file }, { cwd: dir })
+        expect(config.configSourceWarnings.join()).toContain('privacy.agents[0].rules[0].' + Object.keys(invalid)[0])
+        expect(config.configSourceWarnings.join()).not.toContain('PRIVATE')
+        const spans = buildSpanModels(fixture(), config)
+        expect(spans.every(span => !span.findings?.length)).toBe(true)
+        for (const value of [input, output, result, secret, 'example']) expect(JSON.stringify(spans)).not.toContain(value)
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
 })

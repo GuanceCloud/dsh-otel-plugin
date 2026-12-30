@@ -46,6 +46,7 @@ interface Location {
   category: ContentCategory
   shape: Shape
   json?: boolean
+  historyRoot?: string[]
 }
 
 function childLocation(parent: Location, key: string, shape: Shape): Location {
@@ -66,7 +67,11 @@ function classify(parent: Location, key: string, value: unknown): Location {
   else if ((parent.shape === 'message' || parent.shape === 'part') &&
     (key === 'content' || key === 'parts') && Array.isArray(value)) shape = 'parts'
   const child = childLocation(parent, key, shape)
-  if (shape === 'message') child.category = messageCategory(value, parent.category)
+  if (shape === 'message') {
+    child.category = messageCategory(value, parent.category)
+    // A category selector at the history root applies to matching messages only.
+    if (parent.shape === 'history') child.historyRoot = parent.path
+  }
   const partType = shape === 'part' ? object(value)?.type : undefined
   if ((partType === 'image' || partType === 'file') ||
     ((parent.shape === 'message' || parent.shape === 'part') && (key === 'attachment' || key === 'attachments'))) {
@@ -125,10 +130,37 @@ export class SpanContent {
     return [...this.findings.values()]
   }
 
-  historyCategory(messages: unknown[]): ContentCategory | undefined {
+  private historyCategory(messages: unknown[]): ContentCategory | undefined {
     if (messages.length === 0) return this.allows('userInput') ? 'userInput' : undefined
     return messages.slice(0, MAX_ITEMS).map(message => messageCategory(message, 'userInput'))
       .find(category => this.allows(category))
+  }
+
+  /** Preview-only selectors need the original role and block type, even if a source rule edits them. */
+  private previewRules: PrivacyRule[] = []
+
+  history(messages: unknown[]): { value: unknown, preview: unknown } {
+    const category = this.historyCategory(messages)
+    if (!category) return { value: undefined, preview: undefined }
+    const field = 'gen_ai.input.messages'
+    const value = this.capture('userInput', field, messages, 'history')
+    let preview = value
+    const selectors = this.policy.rules.filter(rule => rule.path && matchesPath(rule.path, ['input_preview']))
+    const mixed = selectors.some(rule => rule.category)
+    if (mixed) {
+      // Rebuild from the original, bounded input so edits never run twice on a replacement.
+      const copy = new SpanContent(this.policy, this.mode, this.limit)
+      copy.previewRules = selectors
+      preview = copy.capture('userInput', field, messages, 'history')
+      for (const [key, finding] of copy.findings) {
+        if (this.findings.size < MAX_FINDINGS) this.findings.set(key, finding)
+      }
+    }
+    const text = Array.isArray(preview) ? preview.map(item => JSON.stringify(item)).join('') : preview
+    return {
+      value,
+      preview: mixed && typeof text === 'string' ? clip(text, this.limit) : this.derived(category, 'input_preview', text),
+    }
   }
 
   capture(category: ContentCategory, field: string, value: unknown, shape: Shape = 'plain'): unknown {
@@ -160,8 +192,11 @@ export class SpanContent {
   private matchingRules(key: string, loc: Location, scoped: boolean): PrivacyRule[] {
     return this.policy.rules.filter(rule =>
       (!scoped || rule.path) &&
+      (!rule.category || rule.category === loc.category && loc.shape !== 'history') &&
       (!rule.matchKey || SECRET_KEY.test(key) || ACCESS_KEY.test(key)) &&
-      (!rule.path || matchesPath(rule.path, loc.path) || loc.canonical && matchesPath(rule.path, loc.canonical)),
+      (!rule.path || matchesPath(rule.path, loc.path) ||
+        loc.canonical && matchesPath(rule.path, loc.canonical) ||
+        rule.category && loc.historyRoot && matchesPath(rule.path, loc.historyRoot)),
     )
   }
 
@@ -187,7 +222,14 @@ export class SpanContent {
       }
     }
 
-    const rules = this.matchingRules(key, loc, scoped)
+    // A category-only edit on a message must leave other sources (e.g. inline arguments) intact.
+    const envelope = typeof value === 'object' && value !== null && (
+      loc.shape === 'messages' || loc.shape === 'message' || loc.shape === 'parts' ||
+      loc.shape === 'part' && (object(value)?.type === 'tool-call' || object(value)?.type === 'tool-result')
+    )
+    const rules = this.matchingRules(key, loc, scoped).filter(rule =>
+      !envelope || !rule.category || rule.path || rule.pattern || rule.matchKey,
+    )
     for (const rule of rules) if (!rule.pattern) this.addFinding(rule, ruleLocation)
     const whole = rules.find(rule => rule.configured && !rule.pattern)
     const implicitKey = SECRET_KEY.test(key)
@@ -218,15 +260,24 @@ export class SpanContent {
       }
       result = Object.fromEntries(children)
     } else if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
-      result = this.renderText(value, rules, ruleLocation, implicitKey && legacy, legacy, whole)
+      result = this.renderText(value, rules, ruleLocation, implicitKey && legacy, legacy, whole, scoped ? this.limit : MAX_SCAN_CHARS)
     } else if (value === null) {
       result = null
     }
-    if (whole && whole.action !== 'keep') return whole.action === 'drop' ? undefined : clip(replacement(whole), this.limit)
+    if (whole && whole.action !== 'keep') result = whole.action === 'drop' ? undefined : replacement(whole)
     if (legacy && !whole && implicitKey && rules.some(rule => !rule.configured && rule.matchKey) && typeof value === 'object') {
       return MASKED
     }
-    return structuredText && result !== undefined ? clip(JSON.stringify(result), this.limit) : result
+    if (this.previewRules.length && (typeof result === 'string' || typeof result === 'number' || typeof result === 'boolean')) {
+      const previewLoc = { ...ruleLocation, findingRoot: 'input_preview', findingDepth: 0 }
+      const selectors = this.previewRules.filter(rule => !rule.category || rule.category === category)
+      for (const rule of selectors) if (!rule.pattern) this.addFinding(rule, previewLoc)
+      const selected = selectors.find(rule => !rule.pattern)
+      result = this.renderText(result, selectors, previewLoc, false, false, selected, MAX_SCAN_CHARS)
+      if (selected && selected.action !== 'keep') result = selected.action === 'drop' ? undefined : replacement(selected)
+    }
+    if (whole && whole.action !== 'keep') return typeof result === 'string' && scoped ? clip(result, this.limit) : result
+    return structuredText && result !== undefined ? JSON.stringify(result) : result
   }
 
   private renderText(
@@ -236,6 +287,7 @@ export class SpanContent {
     implicitKey: boolean,
     legacy: boolean,
     whole?: PrivacyRule,
+    limit = this.limit,
   ): unknown {
     const text = String(value)
     const edits: TextEdit[] = []
@@ -289,7 +341,7 @@ export class SpanContent {
       } while (matcher?.find())
     }
     if (drop) return undefined
-    if (!edits.length) return typeof value === 'string' ? clip(value, this.limit) : value
-    return renderEdits(text, edits, this.limit)
+    if (!edits.length) return typeof value === 'string' ? clip(value, limit) : value
+    return renderEdits(text, edits, limit)
   }
 }

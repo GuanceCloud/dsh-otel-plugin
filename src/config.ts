@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
-import { CLOSED_PRIVACY, compilePrivacyPolicy, INVALID_PRIVACY, type PrivacyPolicy } from './privacy-policy.js'
+import { CLOSED_PRIVACY, compilePrivacyPolicy, INVALID_PRIVACY, PrivacyError, type PrivacyPolicy } from './privacy-policy.js'
 
 /** Content stored in trace attributes. */
 export type ContentCaptureMode = 'none' | 'preview' | 'full'
@@ -92,24 +92,23 @@ function captureMode(value: unknown): ContentCaptureMode {
   return value === 'none' || value === 'full' ? value : 'preview'
 }
 
-function readJsonIfExists(file: string): {
+export function readJsonIfExists(file: string): {
   values: Record<string, unknown>
   loaded: boolean
   warning?: string
 } {
   try {
     const content = readFileSync(file, 'utf8').replace(/^\uFEFF/, '')
-    if (!content.trim()) return { values: {}, loaded: true }
     const parsed: unknown = JSON.parse(content)
     if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { values: {}, loaded: true, warning: `config file is not a JSON object: ${file}` }
+      return { values: {}, loaded: true, warning: 'expected a JSON object' }
     }
     return { values: parsed as Record<string, unknown>, loaded: true }
   } catch (error) {
     if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
       return { values: {}, loaded: false }
     }
-    return { values: {}, loaded: true, warning: `failed to read config file: ${file}` }
+    return { values: {}, loaded: true, warning: 'unreadable file or invalid JSON' }
   }
 }
 
@@ -130,7 +129,7 @@ function resolveFileConfig(context: ResolveConfigContext, env: NodeJS.ProcessEnv
     values: { ...global.values, ...local.values },
     privacy: [global.values.privacy, local.values.privacy],
     files: [global.loaded ? globalFile : '', local.loaded ? localFile : ''].filter(Boolean),
-    warnings: [global.warning, local.warning].filter((item): item is string => Boolean(item)),
+    warnings: [global.warning, local.warning].flatMap((warning, i) => warning ? [`config[${i}]: ${warning}`] : []),
   }
 }
 
@@ -224,11 +223,11 @@ export function resolveConfig(
   if (file.warnings.length === 0) {
     try {
       privacy = compilePrivacyPolicy(file.privacy, 'dsh')
-    } catch {
-      // Rule compilation errors can contain the pattern or replacement. Log only a fixed message.
+    } catch (error) {
+      file.warnings.push(error instanceof PrivacyError ? error.message : 'invalid policy')
     }
   }
-  if (privacy.closed) file.warnings.push(INVALID_PRIVACY)
+  if (privacy.closed) file.warnings = file.warnings.map(message => `${INVALID_PRIVACY}. ${message}`)
 
   return {
     enabled: booleanValue(options.enabled ?? env.DSH_OTEL_ENABLED ?? values.enabled, true),
