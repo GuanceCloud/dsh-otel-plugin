@@ -70,14 +70,20 @@ describe(`native backend on DSH telemetry ${version}`, () => {
     vi.stubEnv('DSH_HOME', home)
     const fakeCredential = 'synthetic-private-credential'
     const fakePhone = '13800138000'
-    if (privateCapture) {
+    const number = 'number 123456789012'
+    const masked = 'number [BANK_CARD]'
+    if (!privateCapture) {
+      const guide = readFileSync(new URL('../docs/telemetry-privacy.md', import.meta.url), 'utf8')
+      writeFileSync(join(home, 'gtrace.json'), guide.split('```json')[1]!.split('```')[0]!)
+    } else {
       writeFileSync(join(home, 'gtrace.json'), JSON.stringify({
         privacy: {
           defaults: {
             categories: { userInput: false, assistantOutput: false, toolResults: false, systemInstructions: false },
             rules: [
               { id: 'phone-number', enabled: true },
-              { id: 'test-credential', pattern: fakeCredential, action: 'replace', replacement: 'safe-replacement', riskType: 'credential' },
+              { id: 'skill', category: 'toolArguments', pattern: 'example', action: 'replace', replacement: 'filtered' },
+              { id: 'test-credential', category: 'toolArguments', pattern: fakeCredential, action: 'replace', replacement: 'safe-replacement', riskType: 'credential' },
               { id: 'drop-internal-note', fieldPath: 'gen_ai.tool.call.arguments.internalNote', action: 'drop' },
             ],
           },
@@ -125,6 +131,16 @@ describe(`native backend on DSH telemetry ${version}`, () => {
             },
           } as never, { surfaceOp: 'append' } as never)
         }
+        if (!privateCapture) {
+          if (type === 'user/message') record.body.content[0].text = number + ' 1234567890123456'
+          if (type === 'assistant/message' && record.body.step === 2) record.body.message.content[0].text = number
+          if (type === 'tool/call') record.body.arguments = JSON.stringify({ cmd: number })
+          if (type === 'tool/result') {
+            const blocks = record.body.message.content
+            const result = usesSystemEvents ? blocks : blocks[0].content
+            result[0].text = number
+          }
+        }
         if (privateCapture && type === 'tool/call') {
           const args = JSON.parse(record.body.arguments)
           record.body.arguments = JSON.stringify({
@@ -151,14 +167,27 @@ describe(`native backend on DSH telemetry ${version}`, () => {
       }
       expect(metrics?.includes(Buffer.from('gen_ai.workflow.duration'))).toBe(true)
       expect(metrics?.includes(Buffer.from('gen_ai.client.token.usage'))).toBe(true)
-      if (!privateCapture) return
+      if (!privateCapture) {
+        const spans = decodeSpans(trace!)
+        const root = spans.find(span => span.name === 'invoke_agent')!
+        const calls = spans.filter(span => span.name === 'llm')
+        const tool = spans.find(span => span.name === 'tool:read')!
+        expect(root.attributes.input_preview).toBe(masked + ' 1234567890123456')
+        expect(calls[0]?.attributes['gen_ai.input.messages']).toContain(masked)
+        expect(root.attributes.output_preview).toBe(number)
+        expect(tool.attributes.tool_command).toBe(JSON.stringify(number))
+        expect(tool.attributes['gen_ai.tool.call.result']).toContain(number)
+        expect(calls[1]?.attributes.input_preview).toContain(number)
+        expect(metrics?.includes(Buffer.from(number))).toBe(false)
+        return
+      }
       for (const signal of ['/v1/traces', '/v1/metrics']) {
         const retries = captures.filter(item => item.path === signal)
         expect(retries).toHaveLength(2)
         expect(retries[1]?.body.equals(retries[0]!.body)).toBe(true)
       }
       for (const { body } of captures) {
-        for (const raw of [fakeCredential, fakePhone, 'synth-wire-note', 'synth-wire-error',
+        for (const raw of [fakeCredential, fakePhone, 'example', 'synth-wire-note', 'synth-wire-error',
           'synth-wire-instructions', 'Inspect the fixture', 'Done', 'fixture result']) {
           expect(body.includes(Buffer.from(raw))).toBe(false)
         }

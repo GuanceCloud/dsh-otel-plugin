@@ -1,42 +1,120 @@
-# Configure DeepSeek Harness telemetry privacy
+# DSH telemetry privacy
 
-Add the following settings to `$DSH_HOME/gtrace.json`. When `DSH_HOME` is unset, use `~/.dsh/gtrace.json`. If your installation uses `DSH_OTEL_CONFIG_FILE`, use that file and keep the variable set when launching DSH. A project can add a policy in `.dsh/gtrace.json` in its working directory. Keep existing endpoint and authentication settings in the file, then restart DSH to load the policy.
+Merge `privacy` into `$DSH_HOME/gtrace.json` (default `~/.dsh/gtrace.json`) or
+the user file selected by `DSH_OTEL_CONFIG_FILE`. Keep existing credentials
+and endpoint settings. A project can add `.dsh/gtrace.json` under its working
+directory. Restart DSH after changes. Each backend uses its startup policy,
+including for queued work. SDK retries reuse filtered bytes. DSH session
+history and independent exporters have separate settings.
 
-This example turns off user input and assistant output, masks supported phone numbers in the tool content still being captured, and drops `internalNote` from tool arguments.
+**Version boundary.** The category selector, offline checker and optional
+email, IPv4 and JWT rules require a build containing this change. Plugin
+v0.1.10 supports category switches but rejects `rules[].category`.
+
+## Replace only the matching digits
+
+Save as `privacy-test.json`.
 
 ```json
 {
-  "captureContent": "preview",
   "privacy": {
-    "defaults": {
-      "categories": {
-        "userInput": false,
-        "assistantOutput": false
-      },
-      "rules": [
-        { "id": "phone-number", "enabled": true },
-        {
-          "id": "drop-internal-note",
-          "fieldPath": "gen_ai.tool.call.arguments.internalNote",
-          "action": "drop"
-        }
-      ]
+    "agents": {
+      "dsh": {
+        "rules": [{
+          "id": "test-number",
+          "category": "userInput",
+          "pattern": "\\b[0-9]{12}\\b",
+          "action": "replace",
+          "replacement": "[BANK_CARD]"
+        }]
+      }
     }
   }
 }
 ```
 
-Set individual switches in `privacy.defaults.categories`. Omitted categories are enabled. `toolArguments` also controls commands and argument-derived Skill paths. `toolResults` also controls the result copies in later model calls. `attachments` controls DSH image and file blocks within captured messages and results. The plugin exports their filtered references without opening attachment files. `systemInstructions` controls system and developer messages if present in the normalized input. DSH's native system and developer events, legacy request-header prompts, and plugin-injected context are outside the plugin's capture surface.
+In prompts, `number 123456789012` becomes `number [BANK_CARD]`. The rule leaves
+16-digit numbers and the same digits in replies, commands and results intact.
 
-The optional `privacy.agents.dsh` section accepts its own `categories` and `rules`. The plugin merges shared defaults from the user and project files, then applies the DSH overrides from the same files. Within each scope, the project settings take precedence. Rules are patched by ID, with higher-priority rules evaluated first.
+## Check locally
 
-The existing capture-mode precedence is Cordis configuration, `DSH_OTEL_CAPTURE_CONTENT`, project `gtrace.json`, user `gtrace.json`, then `preview`. `none` suppresses all captured content and findings. `preview` limits each content attribute to 1,024 characters or the configured `maxAttributeLength`, whichever is lower. `full` uses `maxAttributeLength`. An unreadable or invalid config suppresses content and findings while keeping telemetry metadata and metrics available.
+From the installed plugin directory with dependencies installed (or after
+`npm run build` in a checkout), pass one file or both in user/project order.
 
-## Rules and findings
+```sh
+node dist/check-privacy.js ./privacy-test.json
+node dist/check-privacy.js /path/to/user/gtrace.json /path/to/project/.dsh/gtrace.json
+```
 
-- Use `fieldPath` for a dot-separated attribute or nested field, such as `gen_ai.tool.call.arguments.internalNote`. A `*` matches one segment, including an array index. Canonical tool argument and result paths also apply to their copies in model messages. Rules for derived fields use the exported attribute name, such as `tool_command`.
-- Use `pattern` for an RE2-compatible expression. A rule with both selectors requires both to match. `keep` preserves the match, `mask` replaces it with `[REDACTED]`, `replace` uses a literal `replacement`, and `drop` omits the matched value. Derived previews and commands use the processed source values.
-- The existing DSH credential-key, Bearer, and `sk-`/`pk-`/`ak-` masks apply by default. The `phone-number` rule is off until enabled. Built-in IDs also include `credential-key`, `credential-bearer`, `credential-token`, `credential-header`, `credential-assignment`, `credential-private-key-block`, and `credential-private-key-remainder`. Configure an ID to enable its full redaction behavior, override it, or disable it. Extended credential checks report findings by default and require an explicit rule entry to add redaction beyond the existing DSH masks.
-- Set `riskType` to emit a finding for a custom rule. The plugin evaluates eligible content before redaction, within bounded depth, size, and item limits. A span can carry up to 32 deduplicated findings in the JSON attribute `gtrace.risk.findings`, subject to `maxAttributeLength`. Findings contain the rule ID, risk type, category, field path with nested segments replaced by `*`, and the exported trace/span IDs. They contain no matched values.
+The checker reads only the supplied configuration files and validates all
+Agent overrides without starting DSH or contacting a server. It fails for
+missing files or no `privacy` section across the files. At runtime missing
+files or sections contribute no overrides. Unreadable files, malformed JSON
+and invalid policies disable content and findings. Indexes start at zero.
+Agent indexes follow sorted keys within each file. Test with synthetic data
+after validation to confirm a rule matches.
 
-The installers preserve the policy during upgrades. `--no-config` leaves the file untouched. The policy applies to this plugin's OTLP export. DSH manages its own session history and native telemetry separately. OTLP retries reuse the processed payload. Guance ABA alerting from `gtrace.risk.findings` still requires platform-side validation.
+## Categories and paths
+
+All switches default to on. Names are case-sensitive. Use these paths for
+native telemetry 0.1.0-rc.7 and 0.2.1-rc.2.
+
+| Category | Captured content and example paths |
+| --- | --- |
+| `userInput` | Prompt text at `gen_ai.input.messages.*.content.*.text` and `input_preview` |
+| `assistantOutput` | Reply and reasoning text at `gen_ai.output.messages.*.parts.*.text` and `output_preview` |
+| `toolArguments` | `gen_ai.tool.call.arguments`, including `.cmd` or `.command`, derived `tool_command`, `gen_ai.skill.path` and `gen_ai.skill.name` (aliases `skill.path`, `skill.name`) |
+| `toolResults` | `gen_ai.tool.call.result.*.text`, including later model input copies |
+| `systemInstructions` | Only system/developer messages already in normalized input. Native system events, request-header prompts and injected context are excluded. |
+| `attachments` | Image or file references when present, e.g. `gen_ai.input.messages.*.content.*.attachment.attachmentId`. The plugin never opens files. The containing message or result must also be enabled. |
+
+Use canonical tool paths for inline JSON arguments and history copies.
+Malformed arguments receive text filtering only. Editing a preview or command
+alone leaves its source intact. Paths use dot-separated labels or zero-based
+indexes, up to 256 characters. Each `*` matches one segment.
+
+`captureContent` precedence is Cordis, `DSH_OTEL_CAPTURE_CONTENT`, project,
+user, then `preview`. Both `preview` and `full` filter before clipping to
+`maxAttributeLength`. Preview also caps content at 1,024 characters.
+`none` skips all content and findings. A disabled category skips its content
+and risk checks. Session IDs, lengths, operation metadata and metrics remain.
+
+## Shared rules and overrides
+
+```json
+{
+  "privacy": {
+    "defaults": {"rules": [{"id": "email-address", "enabled": true}]},
+    "agents": {"dsh": {"categories": {"toolResults": false}}}
+  }
+}
+```
+
+Rules run in array order, starting with project then user `privacy.agents.dsh`,
+then project and user `privacy.defaults`, then remaining built-ins. Reuse
+an ID to override specific fields. Omitted switches and rule fields,
+including `enabled` and `category`, are inherited.
+
+New rules default to enabled. Supply a unique `id`, an `action` and at least
+one of `category`, `fieldPath` or RE2 `pattern`. All selectors must match.
+Omitting `category` keeps a rule applicable across sources. Without a pattern
+the first matching whole-value rule wins. Patterns match original scalar
+text in priority order. Earlier matches win overlaps, except any matching
+pattern with `drop` removes the value.
+
+- `mask` writes `[REDACTED]`. `replace` writes the literal `replacement`.
+- `drop` removes the value. `keep` preserves the match. On containers it skips
+  implicit credential masking below them. Explicit child rules still apply.
+
+DSH masks credential keys, Bearer credentials and sk-/pk-/ak- tokens by
+default. Extended credential checks can report without masking. Configure
+`credential-key`, `credential-bearer`, `credential-token`, `credential-header`,
+`credential-assignment`, `credential-private-key-block` or
+`credential-private-key-remainder` explicitly to apply their actions.
+Enable `phone-number`, `email-address`, `ipv4-address` or `credential-jwt`
+by ID to opt in.
+
+Add `riskType` for custom findings. IDs, risk types and path labels use
+1–64 ASCII letters, digits, underscores or hyphens. Within scan limits,
+detection precedes masking and clipping. `gtrace.risk.findings` holds up to
+32 distinct findings per span without matched values.

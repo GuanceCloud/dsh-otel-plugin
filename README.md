@@ -162,7 +162,7 @@ dsh --profile headless 'inspect this project'
 
 ## 隐私
 
-在 `$DSH_HOME/gtrace.json`（默认 `~/.dsh/gtrace.json`）的 `privacy` 中配置内容分类与脱敏规则。默认沿用 DSH 的凭据掩码，电话号码规则需显式启用。配置示例包含如何分别关闭用户输入和助手输出，并说明规则、风险发现、项目覆盖与升级行为。[Configure DeepSeek Harness telemetry privacy](docs/telemetry-privacy.md)
+在 `$DSH_HOME/gtrace.json`（默认 `~/.dsh/gtrace.json`）的 `privacy` 中配置内容分类与脱敏规则。默认沿用 DSH 的凭据掩码，电话号码规则需显式启用。配置示例说明如何仅替换用户输入中的匹配数字、关闭工具结果及离线校验策略。[Configure DeepSeek Harness telemetry privacy](docs/telemetry-privacy.md)
 
 ## 开发验证
 
